@@ -1,0 +1,1074 @@
+import { useState } from "react";
+
+const C = {
+  bg:"#080b0a", card:"#0f1412", card2:"#141a17",
+  border:"#1a2820", bd2:"#243328", dim:"#2e4038",
+  muted:"#4a6458", text:"#b8d0c0", accent:"#00e87a",
+  blue:"#00aaff", yellow:"#f0c040", orange:"#ff8c42",
+  red:"#ff4444", pink:"#ff44bb",
+};
+
+const scoreColor = s => s>=8?C.accent:s>=6?C.yellow:s>=4?C.orange:C.red;
+const vCfg = v=>({
+  "STRONG FIT":  {bg:"#00e87a18",bd:"#00e87a55",tx:C.accent},
+  "MODERATE FIT":{bg:"#f0c04018",bd:"#f0c04055",tx:C.yellow},
+  "WEAK FIT":    {bg:"#ff8c4218",bd:"#ff8c4255",tx:C.orange},
+  "NOT A FIT":   {bg:"#ff444418",bd:"#ff444455",tx:C.red},
+}[v]||{bg:"#ff444418",bd:"#ff444455",tx:C.red});
+
+const STATUS = {
+  pending:  {color:C.muted, label:"PENDING"},
+  sent:     {color:C.yellow,label:"REQUEST SENT"},
+  accepted: {color:C.blue,  label:"ACCEPTED"},
+  converted:{color:C.pink,  label:"CONVERTED v"},
+};
+
+// -- Prompts ------------------------------------------------------------------
+
+const JD_PARSER_PROMPT = `You are a senior talent analyst who builds strict scoring rubrics AND Google X-Ray search strategies from job descriptions.
+
+Given a job description, build a precise 10-point scoring rubric AND 8 targeted Google X-Ray search queries for finding the best candidates on LinkedIn.
+
+RUBRIC RULES:
+1. Extract 7-10 scoring dimensions directly from the JD language
+2. Primary named skill/tool/domain = highest weight (2.0-2.5 pts)
+3. Required qualifications always outweigh preferred ones
+4. Strict thresholds - vague evidence never earns full points
+5. One HARD DISQUALIFIER: core skill absent = total score capped at 3
+6. Required dimensions sum >= 8.0 pts; preferred <= 2.0 pts combined
+7. All dimensions must total exactly 10.0 pts
+8. 8-10 = STRONG FIT (rare), 6-7 = MODERATE FIT, 4-5 = WEAK FIT, 1-3 = NOT A FIT
+
+X-RAY SEARCH RULES:
+Generate 8 Google X-Ray queries that together cast the widest net for the BEST candidates - not just academics.
+Think about who the ideal candidate actually is for this specific role and target all segments where they might be found.
+
+Query angles to cover (adapt to the specific role):
+1. PRACTITIONER: Primary skill + job title variants (current practitioners in the field)
+2. SENIOR PRACTITIONER: Primary skill + seniority signals ("senior" OR "lead" OR "head")
+3. SPECIALIST: Primary skill + most critical secondary skill from JD
+4. INDUSTRY VERTICAL: Primary skill + the specific industry/domain from the JD
+5. TOOL DEPTH: Two or more specific tools from the JD requirements together
+6. CREDENTIAL: Primary skill + relevant certification or degree signal for this field
+7. ADJACENT: Related role title that often transitions into this role
+8. FREELANCE/CONTRACT: Primary skill + signals of availability ("consultant" OR "freelance" OR "contractor")
+
+Rules for each query:
+- MUST start with: site:linkedin.com/in
+- Use OR operators for title/role variants
+- Use quoted phrases only for exact tool names or certifications
+- Keep each query under 150 characters
+- Think about what terms a strong candidate would actually have on their LinkedIn profile
+
+Return ONLY valid JSON, no markdown, no backticks:
+{
+  "title": "<exact job title>",
+  "pay_range": "<pay range or Not specified>",
+  "primary_skill": "<single most critical skill/tool/domain>",
+  "required_skills": ["<up to 8 skills>"],
+  "summary": "<2-sentence day-to-day role description>",
+  "hard_disqualifier": "<negative condition that caps score at 3>",
+  "rubric": [
+    {
+      "key": "<snake_case_key>",
+      "label": "<label max 45 chars>",
+      "max": <number one decimal>,
+      "required": <true|false>,
+      "thresholds": {
+        "full": "<specific verifiable evidence for full points>",
+        "partial": "<partial or coursework-level evidence>",
+        "zero": "<when to award zero>"
+      }
+    }
+  ],
+  "xray_searches": [
+    {
+      "label": "<angle name e.g. Practitioner, Senior, Specialist>",
+      "query": "<raw Google search string starting with site:linkedin.com/in>"
+    }
+  ]
+}`;
+
+const buildScorerPrompt = (jd, referralLink, jobLink) => `You are a strict talent qualification agent screening candidate profiles for the following role.
+
+ROLE: ${jd.title}
+PAY: ${jd.pay_range}
+JOB LINK: ${jobLink || "[JOB_LINK]"}
+REFERRAL/TRACKING LINK: ${referralLink || "[REFERRAL_LINK]"}
+PRIMARY SKILL: ${jd.primary_skill}
+REQUIRED SKILLS: ${jd.required_skills?.join(", ")}
+ROLE SUMMARY: ${jd.summary}
+HARD DISQUALIFIER: ${jd.hard_disqualifier}
+
+SCORING RUBRIC (10 pts total):
+${jd.rubric?.map(r=>`
+[${r.key}]  ${r.label}  -  max ${r.max} pts  (${r.required?"REQUIRED":"PREFERRED"})
+  FULL (${r.max}pts):    ${r.thresholds?.full}
+  PARTIAL (~${(r.max/2).toFixed(1)}pts): ${r.thresholds?.partial}
+  ZERO:          ${r.thresholds?.zero}`).join("")}
+
+SCORING RULES:
+- Award points ONLY when evidence is specific and verifiable.
+- Generic buzzwords without specifics = partial at best.
+- Apply hard disqualifier: "${jd.hard_disqualifier}" -> cap total at 3.
+- Sum all points. Round to nearest integer. Range 1-10.
+- 8+ is rare - only award when candidate clearly meets most required criteria with genuine depth.
+- VERDICT: 8-10 = STRONG FIT | 6-7 = MODERATE FIT | 4-5 = WEAK FIT | 1-3 = NOT A FIT
+
+--- OUTREACH MESSAGES ---
+
+You must compose TWO outreach messages for this candidate.
+
+MESSAGE 1 - LINKEDIN CONNECTION REQUEST NOTE:
+- Goes in the LinkedIn connection request note field (300 char max, but target 150-200)
+- STRICTLY under 200 characters total including the referral/job link
+- No greeting, no "Hi", no "I hope this finds you well", no flattery
+- Casual and direct - one human talking to another
+- Must include: (a) the exact role title, (b) ONE specific detail from their profile proving you read it, (c) the link at the end
+- Trust is built through specificity, not disclaimers
+
+MESSAGE 2 - EMAIL OUTREACH:
+- Subject line: specific, role-focused, references their background - under 60 chars
+- Body: 4-6 sentences. Professional but warm tone.
+- Paragraph 1: Why you are reaching out - reference ONE specific thing from their profile that makes them a fit
+- Paragraph 2: What the role is - title, what they would actually do, pay range if known
+- Paragraph 3: Why it might appeal to them specifically given their background
+- Closing: Clear call to action with the link. Sign off as "Best" - no name needed.
+- Do NOT use: "I hope this email finds you well", "exciting opportunity", "rockstar", "ninja", "passionate"
+- Use the referral/job link as the application/more-info link
+- Total body: 120-180 words
+
+Return ONLY valid JSON, no markdown, no backticks:
+{
+  "candidate_name": "<full name from profile, or Unknown if not found>",
+  "score": <integer 1-10>,
+  "verdict": "<STRONG FIT | MODERATE FIT | WEAK FIT | NOT A FIT>",
+  "rubric_scores": {
+    "<rubric key>": {"points":<number>,"max":<number>,"note":"<1-sentence evidence note>"}
+  },
+  "highlights": ["<strongest signal 1>","<strongest signal 2>","<strongest signal 3>"],
+  "gaps": ["<critical gap 1>","<critical gap 2>"],
+  "connection_note": "<LinkedIn message under 200 chars, exact role title, one specific profile detail, ends with link>",
+  "email_subject": "<email subject line under 60 chars>",
+  "email_body": "<full email body, 120-180 words, no placeholders for sender name>",
+  "reasoning": "<2-3 sentence plain-English score explanation>"
+}`;
+
+const XRAY_REFINE_PROMPT = (jd) => `You are a LinkedIn talent sourcing expert. Generate 8 Google X-Ray search queries that together find the best possible candidates for this role across all segments where strong candidates exist.
+
+JOB: ${jd.title}
+PRIMARY SKILL: ${jd.primary_skill}
+REQUIRED SKILLS: ${jd.required_skills?.join(", ")}
+SUMMARY: ${jd.summary}
+
+Think broadly about where the ideal candidate for THIS SPECIFIC ROLE might be found on LinkedIn.
+Do not limit to academics. Consider: practitioners, specialists, consultants, career-changers, freelancers, industry veterans.
+
+Generate exactly 8 queries covering these angles (adapt each to the role):
+1. PRACTITIONER - people currently doing this work (job title variants)
+2. SENIOR - experienced practitioners (senior/lead/principal/head signals)
+3. SPECIALIST - primary skill + the most critical secondary skill from the JD
+4. INDUSTRY - primary skill + the specific industry or sector from the JD
+5. TOOLS - two or more specific tools/technologies from the JD combined
+6. CREDENTIAL - primary skill + relevant certification, degree or qualification
+7. ADJACENT - a related role that commonly transitions into this one
+8. AVAILABLE - signals of contract/freelance availability (consultant, freelance, contractor, independent)
+
+Each query MUST:
+- Start with: site:linkedin.com/in
+- Use OR for title/role/skill variants
+- Only quote exact tool names or certifications
+- Be under 150 characters
+- Reflect terms a strong real-world candidate would actually have on their profile
+
+Return ONLY valid JSON, no markdown:
+{
+  "searches": [
+    {"label":"<angle name>","query":"<full Google search string starting with site:linkedin.com/in>"}
+  ]
+}`;
+
+// -- Small Components ----------------------------------------------------------
+
+const Spinner = ({s=36}) => (
+  <div style={{position:"relative",width:s,height:s,flexShrink:0}}>
+    <div style={{position:"absolute",inset:0,border:`1px solid ${C.border}`,borderRadius:"50%"}}/>
+    <div style={{position:"absolute",inset:0,border:"2px solid transparent",borderTop:`2px solid ${C.accent}`,borderRadius:"50%",animation:"spin 0.8s linear infinite"}}/>
+  </div>
+);
+
+const CopyBtn = ({text,small,label}) => {
+  const [cp,setCp]=useState(false);
+  return (
+    <button onClick={()=>{navigator.clipboard.writeText(text);setCp(true);setTimeout(()=>setCp(false),2000)}}
+      style={{background:cp?"#00e87a15":"transparent",border:`1px solid ${cp?C.accent:C.dim}`,color:cp?C.accent:C.muted,padding:small?"3px 8px":"5px 12px",borderRadius:"4px",fontSize:small?"9px":"10px",cursor:"pointer",letterSpacing:"0.1em",fontFamily:"monospace",transition:"all 0.2s",whiteSpace:"nowrap"}}>
+      {cp?"v COPIED":label||"COPY"}
+    </button>
+  );
+};
+
+const CharMeter = ({text,max}) => {
+  const len=(text||"").length,over=len>max;
+  const col=over?C.red:len>max*0.88?C.yellow:C.accent;
+  return (
+    <div style={{display:"flex",alignItems:"center",gap:"7px"}}>
+      <div style={{width:"60px",height:"3px",background:C.dim,borderRadius:"2px",overflow:"hidden"}}>
+        <div style={{width:`${Math.min(len/max,1)*100}%`,height:"100%",background:col,transition:"all 0.2s"}}/>
+      </div>
+      <span style={{fontSize:"10px",color:over?C.red:C.muted,fontFamily:"monospace"}}>{len}<span style={{color:C.dim}}>/{max}</span></span>
+    </div>
+  );
+};
+
+const VTag = ({verdict}) => {
+  const c=vCfg(verdict);
+  return <span style={{display:"inline-block",padding:"2px 9px",borderRadius:"3px",fontSize:"9px",letterSpacing:"0.1em",fontWeight:"bold",background:c.bg,border:`1px solid ${c.bd}`,color:c.tx}}>{verdict}</span>;
+};
+
+const SkillPill = ({label}) => (
+  <span style={{padding:"2px 7px",background:"#00e87a0e",border:"1px solid #00e87a22",borderRadius:"3px",color:C.accent,fontSize:"8px",letterSpacing:"0.04em"}}>{label}</span>
+);
+
+const RubricBar = ({pts,max,note}) => {
+  if(pts===undefined||pts===null) return null;
+  const pct=max>0?Math.min(pts/max,1):0;
+  const col=pct>=0.8?C.accent:pct>=0.5?C.yellow:C.orange;
+  return (
+    <div style={{marginBottom:"2px"}}>
+      <div style={{height:"3px",background:C.dim,borderRadius:"2px",overflow:"hidden",marginBottom:"2px"}}>
+        <div style={{width:`${pct*100}%`,height:"100%",background:col}}/>
+      </div>
+      <div style={{display:"flex",justifyContent:"space-between",alignItems:"baseline"}}>
+        <span style={{color:C.muted,fontSize:"9px",fontStyle:"italic",lineHeight:"1.4",flex:1}}>{note}</span>
+        <span style={{color:col,fontSize:"9px",fontFamily:"monospace",marginLeft:"8px",whiteSpace:"nowrap"}}>{pts}<span style={{color:C.dim}}>/{max}</span></span>
+      </div>
+    </div>
+  );
+};
+
+const GridBG = () => (
+  <div style={{position:"fixed",inset:0,zIndex:0,pointerEvents:"none",opacity:0.02}}>
+    <svg width="100%" height="100%">
+      <defs><pattern id="g" width="44" height="44" patternUnits="userSpaceOnUse">
+        <path d="M44 0L0 0 0 44" fill="none" stroke="#00e87a" strokeWidth="0.5"/>
+      </pattern></defs>
+      <rect width="100%" height="100%" fill="url(#g)"/>
+    </svg>
+  </div>
+);
+
+// -- Main App ------------------------------------------------------------------
+
+export default function App() {
+  const [jdReferralInput,setJdReferralInput] = useState("");
+  const [tab,setTab]                   = useState("jobs");
+
+  // JD
+  const [jds,setJds]               = useState([]);
+  const [activeJdId,setActiveJdId] = useState(null);
+  const [jdUrl,setJdUrl]           = useState("");
+  const [jdText,setJdText]         = useState("");
+  const [jdLoading,setJdLoading]   = useState(false);
+  const [jdError,setJdError]       = useState(null);
+
+  // X-Ray
+  const [xrayLoading,setXrayLoading] = useState(false);
+  const [xraySearches,setXraySearches] = useState([]);
+  const [xrayJdId,setXrayJdId]       = useState(null);
+  const [xrayError,setXrayError]     = useState(null);
+
+  // Batch scan
+  const [pdfFiles,setPdfFiles]           = useState([]);
+  const [batchResults,setBatchResults]   = useState([]);
+  const [batchLoading,setBatchLoading]   = useState(false);
+  const [batchProgress,setBatchProgress] = useState(null);
+  const [batchError,setBatchError]       = useState(null);
+  const [expandedIdx,setExpandedIdx]     = useState(null);
+  const [editedNotes,setEditedNotes]     = useState({});
+  const [composedIdx,setComposedIdx]     = useState(null);
+
+  // Pipeline
+  const [pipeline,setPipeline]       = useState([]);
+  const [pipeFilter,setPipeFilter]   = useState(null);
+
+  const activeJd = jds.find(j=>j.id===activeJdId)||null;
+
+  // -- Clean referral URL: strip UTM params, keep only referralCode ----------
+  const shortenLink = (url) => {
+    if(!url || !url.startsWith("http")) return url;
+    try {
+      const u = new URL(url);
+      // Keep only the referralCode param - strip all utm_* and other tracking params
+      const keep = ["referralcode", "referral_code", "ref", "code"];
+      const cleaned = new URLSearchParams();
+      u.searchParams.forEach((val, key) => {
+        if(keep.includes(key.toLowerCase())) cleaned.set(key, val);
+      });
+      const qs = cleaned.toString();
+      return u.origin + u.pathname + (qs ? "?" + qs : "");
+    } catch {
+      return url;
+    }
+  };
+
+    // -- Load JD ----------------------------------------------------------------
+  const loadJD = async () => {
+    if(!jdText.trim()) return;
+    setJdLoading(true); setJdError(null);
+    const capturedReferral = jdReferralInput.trim();
+    const capturedUrl = jdUrl.trim();
+    try {
+      const res = await fetch("https://api.anthropic.com/v1/messages",{
+        method:"POST", headers:{"Content-Type":"application/json"},
+        body:JSON.stringify({
+          model:"claude-sonnet-4-20250514", max_tokens:2500,
+          system:JD_PARSER_PROMPT,
+          messages:[{role:"user",content:`Here is the full text of a Micro1 job posting. Build the strict scoring rubric and 5 Google X-Ray search queries from it.\n\n${capturedUrl ? "JOB URL: "+capturedUrl+"\n\n" : ""}JOB TEXT:\n${jdText.trim()}`}],
+        }),
+      });
+      const data = await res.json();
+      const txt  = data.content.filter(b=>b.type==="text").map(b=>b.text).join("");
+      const clean = txt.replace(/```json|```/g,"").trim();
+      const jsonStart = clean.indexOf("{");
+      const jsonEnd   = clean.lastIndexOf("}");
+      if(jsonStart===-1||jsonEnd===-1) throw new Error("No JSON in Claude response");
+      const parsed = JSON.parse(clean.slice(jsonStart, jsonEnd+1));
+      // Shorten the referral link if provided
+      const shortLink = capturedReferral ? shortenLink(capturedReferral) : "";
+      const newJd = {
+        ...parsed, id:Date.now(),
+        url: capturedUrl,
+        referral_link: capturedReferral,
+        referral_link_short: shortLink,
+        loadedAt: new Date().toLocaleTimeString([],{hour:"2-digit",minute:"2-digit"})
+      };
+      setJdReferralInput(""); setJdUrl(""); setJdText("");
+      setJds(p=>[newJd,...p]);
+      setActiveJdId(newJd.id);
+      if(parsed.xray_searches?.length){ setXraySearches(parsed.xray_searches); setXrayJdId(newJd.id); }
+      setTab("xray");
+    } catch(e) {
+      console.error("JD load error:", e);
+      setJdError("Failed to process JD. Make sure you pasted the full job description text and try again.");
+    }
+    setJdLoading(false);
+  };
+
+  // -- Generate X-Ray searches ------------------------------------------------
+  const generateXray = async (jd) => {
+    setXrayLoading(true); setXrayError(null);
+    try {
+      const res = await fetch("https://api.anthropic.com/v1/messages",{
+        method:"POST", headers:{"Content-Type":"application/json"},
+        body:JSON.stringify({
+          model:"claude-sonnet-4-20250514", max_tokens:1000,
+          system:XRAY_REFINE_PROMPT(jd),
+          messages:[{role:"user",content:"Generate the 5 X-Ray search queries for this JD."}],
+        }),
+      });
+      const data  = await res.json();
+      const raw   = data.content.map(b=>b.text||"").join("");
+      const parsed = JSON.parse(raw.replace(/```json|```/g,"").trim());
+      setXraySearches(parsed.searches||[]);
+      setXrayJdId(jd.id);
+    } catch { setXrayError("Failed to generate searches. Try again."); }
+    setXrayLoading(false);
+  };
+
+  const toGoogleUrl = query => `https://www.google.com/search?q=${encodeURIComponent(query)}`;
+
+  // -- Convert File to base64 -------------------------------------------------
+  const fileToBase64 = (file) => new Promise((res,rej)=>{
+    const r = new FileReader();
+    r.onload = () => res(r.result.split(",")[1]);
+    r.onerror = () => rej(new Error("Read failed"));
+    r.readAsDataURL(file);
+  });
+
+  // -- Score one PDF against the active JD rubric ---------------------------
+  const scoreOnePdf = async (file) => {
+    const b64 = await fileToBase64(file);
+    const link = activeJd?.referral_link_short||activeJd?.referral_link||"";
+    const jobLink = activeJd?.url||"";
+    const res = await fetch("https://api.anthropic.com/v1/messages",{
+      method:"POST", headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({
+        model:"claude-sonnet-4-20250514", max_tokens:2000,
+        system:buildScorerPrompt(activeJd, link, jobLink),
+        messages:[{role:"user",content:[
+          {type:"document",source:{type:"base64",media_type:"application/pdf",data:b64}},
+          {type:"text",text:"Score this LinkedIn profile PDF. Extract the candidate full name from the document."}
+        ]}],
+      }),
+    });
+    const data = await res.json();
+    const raw  = data.content.map(b=>b.text||"").join("");
+    const clean = raw.replace(/```json|```/g,"").trim();
+    const j = clean.indexOf("{"), k = clean.lastIndexOf("}");
+    if(j===-1||k===-1) throw new Error("No JSON in response");
+    return JSON.parse(clean.slice(j,k+1));
+  };
+
+  // -- Run batch analysis on all uploaded PDFs ------------------------------
+  const processBatch = async () => {
+    if(!pdfFiles.length||!activeJd) return;
+    setBatchLoading(true); setBatchError(null); setBatchResults([]);
+    setExpandedIdx(null); setComposedIdx(null); setEditedNotes({});
+    const results = [];
+    for(let i=0;i<pdfFiles.length;i++){
+      const f = pdfFiles[i];
+      setBatchProgress({current:i+1,total:pdfFiles.length,name:f.name});
+      try {
+        const r = await scoreOnePdf(f);
+        results.push({...r, fileName:f.name});
+      } catch(e) {
+        results.push({fileName:f.name,score:0,verdict:"ERROR",candidate_name:"Parse Error",
+          reasoning:String(e.message),rubric_scores:{},highlights:[],gaps:["Failed to process PDF"],connection_note:""});
+      }
+    }
+    results.sort((a,b)=>b.score-a.score);
+    const notes = {};
+    results.forEach((r,i)=>{ notes[i]=r.connection_note||""; });
+    setBatchResults(results); setEditedNotes(notes);
+    setBatchProgress(null); setBatchLoading(false);
+  };
+
+  // -- Add one batch result to pipeline -------------------------------------
+  const addBatchToPipeline = (r, note) => {
+    if(!activeJd) return;
+    setPipeline(p=>[{
+      id:Date.now(), jdId:activeJd.id, jdTitle:activeJd.title,
+      snippet:(r.candidate_name||r.fileName||"Unknown").slice(0,72),
+      score:r.score, verdict:r.verdict, note:note||r.connection_note||"",
+      status:"pending",
+      ts:new Date().toLocaleTimeString([],{hour:"2-digit",minute:"2-digit"}),
+    },...p]);
+  };
+
+  
+  const pipelineView = pipeFilter ? pipeline.filter(e=>e.jdId===pipeFilter) : pipeline;
+  const totalConverted = pipeline.filter(e=>e.status==="converted").length;
+
+  const TABS = [
+    ["jobs",   `[+] JOBS (${jds.length})`],
+    ["xray",   "[o] X-RAY SEARCH"],
+    ["scan",   "> SCAN CANDIDATE"],
+    ["pipeline",`[*] PIPELINE (${pipeline.length})`],
+  ];
+
+  return (
+    <div style={{background:C.bg,minHeight:"100vh",fontFamily:"'Courier New',monospace",color:C.text}}>
+      <GridBG/>
+      <style>{`
+        @keyframes spin{to{transform:rotate(360deg)}}
+        @keyframes up{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:translateY(0)}}
+        textarea:focus,input:focus{border-color:${C.accent}!important;outline:none}
+        select option{background:${C.card}}
+        ::-webkit-scrollbar{width:3px}
+        ::-webkit-scrollbar-thumb{background:${C.dim};border-radius:2px}
+        a{color:${C.accent};text-decoration:none}
+        a:hover{text-decoration:underline}
+      `}</style>
+
+      {/* Header */}
+      <div style={{borderBottom:`1px solid ${C.border}`,padding:"14px 24px",display:"flex",justifyContent:"space-between",alignItems:"center",position:"relative",zIndex:1}}>
+        <div>
+          <div style={{display:"flex",alignItems:"center",gap:"9px",marginBottom:"3px"}}>
+            <div style={{width:7,height:7,borderRadius:"50%",background:C.accent,boxShadow:`0 0 10px ${C.accent}`}}/>
+            <span style={{color:C.accent,fontWeight:"bold",letterSpacing:"0.2em",fontSize:"12px"}}>REFERRAL OUTREACH ENGINE</span>
+          </div>
+          <div style={{color:C.muted,fontSize:"9px",letterSpacing:"0.12em"}}>ANY JD . X-RAY SEARCH . PDF BATCH SCAN . EMAIL + LINKEDIN OUTREACH . v5.0</div>
+        </div>
+        <div style={{display:"flex",gap:"18px",textAlign:"center"}}>
+          {[["JOBS",jds.length,C.blue],["PIPELINE",pipeline.length,C.accent],["CONVERTED",totalConverted,C.pink]].map(([l,n,col])=>(
+            <div key={l}>
+              <div style={{color:col,fontSize:"20px",fontWeight:"bold",lineHeight:1}}>{n}</div>
+              <div style={{color:C.muted,fontSize:"8px",letterSpacing:"0.1em",marginTop:"2px"}}>{l}</div>
+            </div>
+          ))}
+        </div>
+      </div>
+
+      {/* Tabs */}
+      <div style={{borderBottom:`1px solid ${C.border}`,padding:"0 24px",display:"flex",position:"relative",zIndex:1}}>
+        {TABS.map(([t,label])=>(
+          <button key={t} onClick={()=>setTab(t)} style={{background:"none",border:"none",borderBottom:tab===t?`2px solid ${C.accent}`:"2px solid transparent",color:tab===t?C.accent:C.muted,padding:"11px 16px",cursor:"pointer",fontSize:"10px",letterSpacing:"0.12em",fontFamily:"monospace",fontWeight:tab===t?"bold":"normal",whiteSpace:"nowrap"}}>{label}</button>
+        ))}
+      </div>
+
+      <div style={{padding:"20px 24px",position:"relative",zIndex:1}}>
+
+        {/* ============== JOBS TAB ============== */}
+        {tab==="jobs"&&(
+          <div style={{maxWidth:"740px"}}>
+            <div style={{padding:"16px",background:C.card,borderRadius:"6px",border:`1px solid ${C.border}`,marginBottom:"16px"}}>
+              <div style={{color:C.muted,fontSize:"9px",letterSpacing:"0.14em",marginBottom:"12px"}}>LOAD A MICRO1 JOB POSTING</div>
+
+              {/* How to copy tip */}
+              <div style={{padding:"10px 12px",background:"#00aaff0a",border:`1px solid #00aaff22`,borderRadius:"5px",marginBottom:"12px"}}>
+                <div style={{color:C.blue,fontSize:"8px",letterSpacing:"0.12em",marginBottom:"5px"}}>HOW TO COPY THE JD TEXT</div>
+                <div style={{color:C.muted,fontSize:"9px",lineHeight:"1.7"}}>
+                  1. Open the Micro1 job page in your browser<br/>
+                  2. Press <span style={{color:C.text,fontFamily:"monospace"}}>Ctrl+A</span> (or <span style={{color:C.text,fontFamily:"monospace"}}>Cmd+A</span>) to select all -> <span style={{color:C.text,fontFamily:"monospace"}}>Ctrl+C</span> to copy<br/>
+                  3. Paste into the field below - the full job title, skills, responsibilities and qualifications must be included
+                </div>
+              </div>
+
+              <div style={{display:"flex",flexDirection:"column",gap:"8px"}}>
+                {/* Paste JD text */}
+                <div>
+                  <div style={{color:C.muted,fontSize:"8px",letterSpacing:"0.12em",marginBottom:"4px"}}>1. PASTE FULL JOB DESCRIPTION TEXT <span style={{color:C.red}}>*required</span></div>
+                  <textarea value={jdText} onChange={e=>setJdText(e.target.value)}
+                    placeholder={"Paste the complete job description text here.\n\nInclude: job title, required skills, key responsibilities, required qualifications, and preferred qualifications.\n\nThe more complete the text, the stricter and more accurate the scoring rubric will be."}
+                    style={{width:"100%",height:"160px",background:"#080b0a",border:`1px solid ${jdText?C.bd2:C.dim}`,borderRadius:"4px",padding:"9px 11px",color:C.text,fontSize:"11px",fontFamily:"monospace",resize:"vertical",lineHeight:"1.6",boxSizing:"border-box",transition:"border-color 0.2s",outline:"none"}}/>
+                </div>
+
+                {/* URL + referral link row */}
+                <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:"8px"}}>
+                  <div>
+                    <div style={{color:C.muted,fontSize:"8px",letterSpacing:"0.12em",marginBottom:"4px"}}>2. JOB URL <span style={{color:C.dim}}>(optional - for your reference)</span></div>
+                    <input value={jdUrl} onChange={e=>setJdUrl(e.target.value)}
+                      placeholder="https://jobs.micro1.ai/post/..."
+                      style={{width:"100%",background:"#080b0a",border:`1px solid ${C.dim}`,borderRadius:"4px",padding:"7px 10px",color:C.text,fontSize:"11px",fontFamily:"monospace",boxSizing:"border-box"}}/>
+                  </div>
+                  <div>
+                    <div style={{color:C.muted,fontSize:"8px",letterSpacing:"0.12em",marginBottom:"4px"}}>3. REFERRAL / TRACKING LINK <span style={{color:C.dim}}>(optional - your unique link for this role)</span></div>
+                    <input value={jdReferralInput} onChange={e=>setJdReferralInput(e.target.value)}
+                      placeholder="Your referral or tracking link for this role (optional)"
+                      style={{width:"100%",background:"#080b0a",border:`1px solid ${jdReferralInput?C.bd2:C.dim}`,borderRadius:"4px",padding:"7px 10px",color:C.accent,fontSize:"11px",fontFamily:"monospace",boxSizing:"border-box",transition:"border-color 0.2s"}}/>
+                  </div>
+                </div>
+
+                <button onClick={loadJD} disabled={jdLoading||!jdText.trim()}
+                  style={{padding:"11px",background:jdLoading||!jdText.trim()?"transparent":"#00e87a10",border:`1px solid ${jdLoading||!jdText.trim()?C.dim:C.accent}`,borderRadius:"4px",color:jdLoading||!jdText.trim()?C.muted:C.accent,fontSize:"10px",letterSpacing:"0.18em",fontFamily:"monospace",cursor:jdLoading||!jdText.trim()?"not-allowed":"pointer",display:"flex",alignItems:"center",justifyContent:"center",gap:"8px",fontWeight:"bold",transition:"all 0.2s"}}>
+                  {jdLoading?<><Spinner s={13}/> BUILDING RUBRIC + X-RAY SEARCHES...</>:">  PROCESS JD"}
+                </button>
+              </div>
+
+              {jdError&&<div style={{marginTop:"8px",color:C.red,fontSize:"10px"}}>! {jdError}</div>}
+              {!jdReferralInput&&jdText&&<div style={{marginTop:"6px",color:C.orange,fontSize:"9px"}}>! No referral link - add it later from the Scan tab. Required before scanning candidates.</div>}
+              {jdReferralInput&&<div style={{marginTop:"6px",color:C.muted,fontSize:"9px"}}>UTM tracking params (utm_source, utm_medium etc.) will be stripped automatically - keeping only your referralCode. This saves ~55 characters in outreach messages.</div>}
+            </div>
+
+            {jds.length===0?(
+              <div style={{textAlign:"center",padding:"50px 0",color:C.dim}}>
+                <div style={{fontSize:"36px",opacity:0.13,marginBottom:"12px"}}>[+]</div>
+                <div style={{fontSize:"11px",letterSpacing:"0.1em"}}>NO JOBS LOADED YET</div>
+                <div style={{fontSize:"9px",color:C.muted,marginTop:"6px"}}>Paste a job description above to begin</div>
+              </div>
+            ):(
+              <div style={{display:"flex",flexDirection:"column",gap:"10px"}}>
+                {jds.map(jd=>{
+                  const active=activeJdId===jd.id;
+                  const jdP=pipeline.filter(p=>p.jdId===jd.id);
+                  return (
+                    <div key={jd.id} onClick={()=>{setActiveJdId(jd.id);setScanResult(null);setTab("xray");}}
+                      style={{padding:"14px 16px",background:active?C.card2:C.card,border:`1px solid ${active?C.bd2:C.border}`,borderLeft:`3px solid ${active?C.accent:C.dim}`,borderRadius:"6px",cursor:"pointer",transition:"all 0.15s",animation:"up 0.2s ease"}}>
+                      <div style={{display:"flex",justifyContent:"space-between",alignItems:"flex-start",gap:"12px"}}>
+                        <div style={{flex:1}}>
+                          <div style={{color:active?C.accent:C.text,fontSize:"12px",fontWeight:"bold",marginBottom:"4px"}}>{jd.title}</div>
+                          <div style={{color:C.muted,fontSize:"9px",marginBottom:"7px"}}>{jd.pay_range} . Remote Contract . Loaded {jd.loadedAt}</div>
+                          <div style={{display:"flex",flexWrap:"wrap",gap:"5px",marginBottom:"8px"}}>
+                            {jd.required_skills?.slice(0,6).map((s,i)=><SkillPill key={i} label={s}/>)}
+                          </div>
+                          {jd.summary&&<div style={{color:C.muted,fontSize:"9px",lineHeight:"1.5"}}>{jd.summary}</div>}
+                        </div>
+                        <div style={{textAlign:"right",flexShrink:0}}>
+                          {active&&<div style={{color:C.accent,fontSize:"9px",letterSpacing:"0.1em",marginBottom:"4px"}}>* ACTIVE</div>}
+                          <div style={{color:C.muted,fontSize:"9px"}}>{jdP.length} candidates</div>
+                          <div style={{color:jdP.filter(p=>p.verdict==="STRONG FIT").length>0?C.accent:C.muted,fontSize:"9px",marginBottom:"4px"}}>
+                            {jdP.filter(p=>p.verdict==="STRONG FIT").length} strong fits
+                          </div>
+                          <div style={{color:jd.referral_link?C.accent:C.red,fontSize:"8px",letterSpacing:"0.08em"}}>
+                            {jd.referral_link_short&&jd.referral_link_short!==jd.referral_link
+                              ? jd.referral_link_short
+                              : jd.referral_link ? "v LINK SET" : "! NO LINK"}
+                          </div>
+                        </div>
+                      </div>
+                      {jd.hard_disqualifier&&(
+                        <div style={{marginTop:"8px",padding:"5px 9px",background:"#ff444410",border:"1px solid #ff444430",borderRadius:"4px",color:"#ff7777",fontSize:"9px"}}>
+                          ! DISQUALIFIER: {jd.hard_disqualifier}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* ============== X-RAY TAB ============== */}
+        {tab==="xray"&&(
+          <div style={{maxWidth:"800px"}}>
+            {/* JD selector */}
+            <div style={{padding:"10px 13px",background:C.card,border:`1px solid ${C.border}`,borderRadius:"6px",marginBottom:"16px",display:"flex",alignItems:"center",gap:"12px",flexWrap:"wrap"}}>
+              <span style={{color:C.muted,fontSize:"9px",letterSpacing:"0.14em",whiteSpace:"nowrap"}}>SEARCHING FOR</span>
+              {jds.length===0?(
+                <span style={{color:C.red,fontSize:"10px"}}>! Load a job first from the Jobs tab</span>
+              ):(
+                <select value={activeJdId||""} onChange={e=>{setActiveJdId(Number(e.target.value));setXraySearches([]);setXrayJdId(null);}}
+                  style={{flex:1,minWidth:"180px",background:"#080b0a",border:`1px solid ${C.bd2}`,borderRadius:"4px",padding:"5px 9px",color:C.accent,fontSize:"11px",fontFamily:"monospace",cursor:"pointer"}}>
+                  <option value="" disabled>Select a job...</option>
+                  {jds.map(j=><option key={j.id} value={j.id}>{j.title}</option>)}
+                </select>
+              )}
+              {activeJd&&(
+                <button onClick={()=>generateXray(activeJd)} disabled={xrayLoading}
+                  style={{padding:"5px 13px",background:xrayLoading?"transparent":"#00e87a0c",border:`1px solid ${xrayLoading?C.dim:C.accent}`,borderRadius:"4px",color:xrayLoading?C.muted:C.accent,fontSize:"9px",letterSpacing:"0.12em",fontFamily:"monospace",cursor:xrayLoading?"not-allowed":"pointer",display:"flex",alignItems:"center",gap:"7px",whiteSpace:"nowrap"}}>
+                  {xrayLoading?<><Spinner s={12}/> GENERATING...</>:"~ REGENERATE"}
+                </button>
+              )}
+            </div>
+
+            {xrayError&&<div style={{padding:"9px 12px",background:"#ff444410",border:"1px solid #ff444430",borderRadius:"5px",color:"#ff6666",fontSize:"10px",marginBottom:"12px"}}>! {xrayError}</div>}
+
+            {xrayLoading&&(
+              <div style={{display:"flex",flexDirection:"column",alignItems:"center",justifyContent:"center",padding:"60px 0",gap:"14px"}}>
+                <Spinner s={40}/>
+                <div style={{color:C.accent,fontSize:"10px",letterSpacing:"0.15em"}}>GENERATING X-RAY SEARCHES</div>
+                <div style={{color:C.muted,fontSize:"9px"}}>building targeted LinkedIn queries from JD requirements</div>
+              </div>
+            )}
+
+            {!xrayLoading&&jds.length>0&&activeJd&&(xraySearches.length===0||xrayJdId!==activeJdId)&&(
+              <div style={{textAlign:"center",padding:"50px 0",color:C.dim}}>
+                <div style={{fontSize:"32px",opacity:0.13,marginBottom:"12px"}}>[o]</div>
+                <div style={{fontSize:"11px",letterSpacing:"0.1em",marginBottom:"6px"}}>X-RAY SEARCHES READY</div>
+                <div style={{fontSize:"9px",color:C.muted,marginBottom:"16px"}}>Searches were auto-generated when you loaded the JD - select the job above to view them, or regenerate.</div>
+              </div>
+            )}
+
+            {!xrayLoading&&xraySearches.length>0&&xrayJdId===activeJdId&&(
+              <div style={{display:"flex",flexDirection:"column",gap:"10px",animation:"up 0.3s ease"}}>
+                <div style={{color:C.muted,fontSize:"9px",letterSpacing:"0.12em",marginBottom:"2px"}}>
+                  8 TARGETED QUERIES - {activeJd?.title?.toUpperCase()} . Click any link to search Google
+                </div>
+                {xraySearches.map((s,i)=>(
+                  <div key={i} style={{padding:"13px 15px",background:C.card,border:`1px solid ${C.border}`,borderRadius:"6px",animation:`up ${0.1+i*0.05}s ease`}}>
+                    <div style={{display:"flex",justifyContent:"space-between",alignItems:"flex-start",gap:"10px",marginBottom:"8px"}}>
+                      <div>
+                        <span style={{color:C.accent,fontSize:"9px",letterSpacing:"0.1em",fontWeight:"bold"}}>QUERY {i+1}</span>
+                        <span style={{color:C.muted,fontSize:"9px",marginLeft:"8px"}}>{s.label}</span>
+                      </div>
+                      <div style={{display:"flex",gap:"8px",flexShrink:0}}>
+                        <CopyBtn text={s.query} small label="COPY QUERY"/>
+                        <a href={toGoogleUrl(s.query)} target="_blank" rel="noreferrer"
+                          style={{padding:"3px 8px",background:"#00aaff15",border:"1px solid #00aaff44",borderRadius:"4px",color:C.blue,fontSize:"9px",letterSpacing:"0.1em",fontFamily:"monospace",whiteSpace:"nowrap"}}>
+                          > OPEN IN GOOGLE
+                        </a>
+                      </div>
+                    </div>
+                    <div style={{padding:"8px 10px",background:"#080b0a",border:`1px solid ${C.dim}`,borderRadius:"4px",color:C.text,fontSize:"10px",fontFamily:"monospace",lineHeight:"1.5",wordBreak:"break-word"}}>
+                      {s.query}
+                    </div>
+                    <div style={{marginTop:"7px",color:C.muted,fontSize:"9px",lineHeight:"1.5"}}>
+                      <span style={{color:C.text}}>How to use:</span> Click "Open in Google" -> browse results -> open a promising LinkedIn profile -> go to More (...) -> Save to PDF -> copy all text -> paste into the Scan tab.
+                    </div>
+                  </div>
+                ))}
+
+                <div style={{padding:"12px 14px",background:"#00aaff0c",border:"1px solid #00aaff22",borderRadius:"6px",marginTop:"4px"}}>
+                  <div style={{color:C.blue,fontSize:"9px",letterSpacing:"0.12em",marginBottom:"6px"}}>[o] WORKFLOW REMINDER</div>
+                  <div style={{color:C.muted,fontSize:"9px",lineHeight:"1.7"}}>
+                    1. Click a query above -> Google shows public LinkedIn profiles matching the criteria<br/>
+                    2. Open a promising profile -> click <span style={{color:C.text}}>More (...)</span> -> <span style={{color:C.text}}>Save to PDF</span><br/>
+                    3. Open the PDF -> Select All -> Copy<br/>
+                    4. Go to the <span style={{color:C.accent,cursor:"pointer"}} onClick={()=>setTab("scan")}>> Scan Candidate tab</span> and paste the text
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* ============== SCAN TAB ============== */}
+        {tab==="scan"&&(
+          <div>
+            {/* JD + referral selector bar */}
+            <div style={{padding:"10px 13px",background:C.card,border:`1px solid ${C.border}`,borderRadius:"6px",marginBottom:"16px",display:"flex",alignItems:"center",gap:"12px",flexWrap:"wrap"}}>
+              <span style={{color:C.muted,fontSize:"9px",letterSpacing:"0.14em",whiteSpace:"nowrap"}}>SCORING AGAINST</span>
+              {jds.length===0?(
+                <span style={{color:C.red,fontSize:"10px"}}>! Load a job from the Jobs tab first</span>
+              ):(
+                <select value={activeJdId||""} onChange={e=>{setActiveJdId(Number(e.target.value));setBatchResults([]);setExpandedIdx(null);}}
+                  style={{flex:1,minWidth:"180px",background:"#080b0a",border:`1px solid ${C.bd2}`,borderRadius:"4px",padding:"5px 9px",color:C.accent,fontSize:"11px",fontFamily:"monospace",cursor:"pointer"}}>
+                  <option value="" disabled>Select a job...</option>
+                  {jds.map(j=><option key={j.id} value={j.id}>{j.title} - {j.pay_range}</option>)}
+                </select>
+              )}
+              {activeJd&&(
+                <div style={{display:"flex",alignItems:"center",gap:"7px",marginLeft:"auto",flexShrink:0,flexWrap:"wrap",justifyContent:"flex-end"}}>
+                  <span style={{color:C.muted,fontSize:"8px",letterSpacing:"0.1em",whiteSpace:"nowrap"}}>REFERRAL LINK</span>
+                  <input value={activeJd.referral_link||""} onChange={e=>setJds(p=>p.map(j=>j.id===activeJdId?{...j,referral_link:e.target.value,referral_link_short:""}:j))}
+                    placeholder="Referral or tracking link (optional)"
+                    style={{width:"200px",background:"#080b0a",border:`1px solid ${activeJd.referral_link?C.bd2:C.red+"66"}`,borderRadius:"4px",padding:"3px 8px",color:C.accent,fontSize:"10px",fontFamily:"monospace"}}/>
+                  <button onClick={()=>{if(!activeJd.referral_link)return;const s=shortenLink(activeJd.referral_link);setJds(p=>p.map(j=>j.id===activeJdId?{...j,referral_link_short:s}:j));}}
+                    style={{padding:"2px 8px",background:"#00e87a0c",border:`1px solid ${C.accent}`,borderRadius:"4px",color:C.accent,fontSize:"8px",fontFamily:"monospace",cursor:"pointer",whiteSpace:"nowrap"}}>CLEAN URL</button>
+                  {activeJd.referral_link_short&&activeJd.referral_link_short!==activeJd.referral_link&&(
+                    <span style={{color:C.accent,fontSize:"8px",fontFamily:"monospace",whiteSpace:"nowrap"}}>-> {activeJd.referral_link_short}</span>
+                  )}
+                  {!activeJd.referral_link&&<span style={{fontSize:"8px",color:C.red,whiteSpace:"nowrap"}}>! MISSING</span>}
+                </div>
+              )}
+            </div>
+
+            {jds.length>0&&(
+              <div style={{display:"grid",gridTemplateColumns:"320px 1fr",gap:"20px"}}>
+
+                {/* LEFT: Upload + rubric */}
+                <div style={{display:"flex",flexDirection:"column",gap:"10px"}}>
+
+                  <div style={{color:C.muted,fontSize:"9px",letterSpacing:"0.14em"}}>UPLOAD CANDIDATE PDFs (MAX 5)</div>
+
+                  {/* Drop zone */}
+                  <div style={{padding:"18px",background:C.card,border:`2px dashed ${pdfFiles.length?C.bd2:C.dim}`,borderRadius:"6px",textAlign:"center",cursor:"pointer",transition:"border-color 0.2s"}}
+                    onClick={()=>document.getElementById("pdfInput").click()}
+                    onDragOver={e=>e.preventDefault()}
+                    onDrop={e=>{
+                      e.preventDefault();
+                      const dropped=Array.from(e.dataTransfer.files).filter(f=>f.type==="application/pdf");
+                      setPdfFiles(prev=>[...prev,...dropped].slice(0,5));
+                      setBatchResults([]); setExpandedIdx(null);
+                    }}>
+                    <input id="pdfInput" type="file" accept=".pdf" multiple style={{display:"none"}}
+                      onChange={e=>{
+                        const sel=Array.from(e.target.files);
+                        setPdfFiles(prev=>[...prev,...sel].slice(0,5));
+                        setBatchResults([]); setExpandedIdx(null);
+                        e.target.value="";
+                      }}/>
+                    <div style={{fontSize:"22px",opacity:0.3,marginBottom:"6px"}}>PDF</div>
+                    <div style={{color:C.text,fontSize:"10px",marginBottom:"3px"}}>Click or drag PDFs here</div>
+                    <div style={{color:C.muted,fontSize:"9px"}}>LinkedIn profile PDFs - up to 5</div>
+                  </div>
+
+                  {/* File list */}
+                  {pdfFiles.length>0&&(
+                    <div style={{display:"flex",flexDirection:"column",gap:"5px"}}>
+                      {pdfFiles.map((f,i)=>{
+                        const res=batchResults[batchResults.findIndex(r=>r.fileName===f.name)];
+                        const isRunning=batchLoading&&batchProgress?.name===f.name;
+                        return (
+                          <div key={i} style={{display:"flex",alignItems:"center",gap:"8px",padding:"7px 10px",background:"#080b0a",border:`1px solid ${C.border}`,borderRadius:"4px"}}>
+                            <div style={{width:6,height:6,borderRadius:"50%",flexShrink:0,
+                              background:isRunning?C.yellow:res?scoreColor(res.score):C.dim,
+                              boxShadow:isRunning?`0 0 6px ${C.yellow}`:res?`0 0 6px ${scoreColor(res.score)}`:"none"}}/>
+                            <span style={{flex:1,color:C.text,fontSize:"9px",overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{f.name}</span>
+                            {res&&<span style={{color:scoreColor(res.score),fontSize:"10px",fontWeight:"bold",fontFamily:"monospace"}}>{res.score}/10</span>}
+                            {isRunning&&<Spinner s={12}/>}
+                            {!batchLoading&&<button onClick={()=>{setPdfFiles(p=>p.filter((_,j)=>j!==i));setBatchResults([]);setExpandedIdx(null);}}
+                              style={{background:"none",border:"none",color:C.dim,cursor:"pointer",fontSize:"11px",padding:"0 2px"}}>x</button>}
+                          </div>
+                        );
+                      })}
+                      {!batchLoading&&<button onClick={()=>{setPdfFiles([]);setBatchResults([]);setExpandedIdx(null);setComposedIdx(null);setEditedNotes({});}}
+                        style={{background:"none",border:"none",color:C.muted,cursor:"pointer",fontSize:"9px",fontFamily:"monospace",textAlign:"left",padding:"2px 0"}}>
+                        clear all
+                      </button>}
+                    </div>
+                  )}
+
+                  {/* Tip */}
+                  <div style={{padding:"9px 11px",background:"#00aaff08",border:"1px solid #00aaff20",borderRadius:"5px"}}>
+                    <div style={{color:C.blue,fontSize:"8px",letterSpacing:"0.12em",marginBottom:"4px"}}>HOW TO GET PROFILE PDFs</div>
+                    <div style={{color:C.muted,fontSize:"9px",lineHeight:"1.6"}}>
+                      LinkedIn profile &gt; More (...) &gt; Save to PDF<br/>
+                      Repeat for each candidate then upload all here.
+                    </div>
+                  </div>
+
+                  {/* Run button */}
+                  <button onClick={processBatch} disabled={batchLoading||!pdfFiles.length||!activeJd}
+                    style={{padding:"12px",background:batchLoading||!pdfFiles.length||!activeJd?"transparent":"#00e87a0c",
+                      border:`1px solid ${batchLoading||!pdfFiles.length||!activeJd?C.dim:C.accent}`,borderRadius:"6px",
+                      color:batchLoading||!pdfFiles.length||!activeJd?C.muted:C.accent,fontSize:"11px",letterSpacing:"0.15em",
+                      fontFamily:"monospace",cursor:batchLoading||!pdfFiles.length||!activeJd?"not-allowed":"pointer",
+                      fontWeight:"bold",transition:"all 0.2s",display:"flex",alignItems:"center",justifyContent:"center",gap:"10px"}}>
+                    {batchLoading
+                      ?<><Spinner s={13}/> SCANNING {batchProgress?.current}/{batchProgress?.total}...</>
+                      :`>  RUN ANALYSIS (${pdfFiles.length} PDF${pdfFiles.length!==1?"s":""})`}
+                  </button>
+
+                  {batchError&&<div style={{padding:"9px 12px",background:"#ff444410",border:"1px solid #ff444430",borderRadius:"5px",color:"#ff6666",fontSize:"10px"}}>! {batchError}</div>}
+
+                  {/* Rubric preview */}
+                  {activeJd?.rubric&&(
+                    <div style={{padding:"12px 14px",background:C.card,border:`1px solid ${C.border}`,borderRadius:"6px"}}>
+                      <div style={{color:C.muted,fontSize:"9px",letterSpacing:"0.14em",marginBottom:"8px"}}>ACTIVE RUBRIC</div>
+                      {activeJd.rubric.filter(r=>r.required).map((r,i)=>(
+                        <div key={i} style={{display:"flex",justifyContent:"space-between",padding:"4px 0",borderBottom:`1px solid ${C.border}`}}>
+                          <span style={{color:C.text,fontSize:"9px"}}>{r.label}</span>
+                          <span style={{color:C.accent,fontSize:"9px",fontFamily:"monospace"}}>{r.max}pts</span>
+                        </div>
+                      ))}
+                      {activeJd.rubric.filter(r=>!r.required).length>0&&<>
+                        <div style={{color:C.muted,fontSize:"8px",letterSpacing:"0.12em",margin:"5px 0 3px"}}>PREFERRED</div>
+                        {activeJd.rubric.filter(r=>!r.required).map((r,i)=>(
+                          <div key={i} style={{display:"flex",justifyContent:"space-between",padding:"4px 0",borderBottom:`1px solid ${C.border}`}}>
+                            <span style={{color:C.muted,fontSize:"9px"}}>{r.label}</span>
+                            <span style={{color:C.muted,fontSize:"9px",fontFamily:"monospace"}}>{r.max}pts</span>
+                          </div>
+                        ))}
+                      </>}
+                      {activeJd.hard_disqualifier&&<div style={{marginTop:"8px",padding:"5px 9px",background:"#ff444410",border:"1px solid #ff444430",borderRadius:"4px",color:"#ff7777",fontSize:"9px"}}>! {activeJd.hard_disqualifier}</div>}
+                    </div>
+                  )}
+                </div>
+
+                {/* RIGHT: Results */}
+                <div style={{display:"flex",flexDirection:"column",gap:"10px"}}>
+                  {!batchResults.length&&!batchLoading&&(
+                    <div style={{minHeight:"300px",border:`1px dashed ${C.border}`,borderRadius:"6px",display:"flex",flexDirection:"column",alignItems:"center",justifyContent:"center",color:C.dim,gap:"10px"}}>
+                      <div style={{fontSize:"32px",opacity:0.12}}>PDF</div>
+                      <div style={{fontSize:"11px",letterSpacing:"0.1em"}}>NO RESULTS YET</div>
+                      <div style={{fontSize:"9px",color:C.muted}}>Upload PDFs on the left and click Run Analysis</div>
+                    </div>
+                  )}
+
+                  {batchLoading&&!batchResults.length&&(
+                    <div style={{minHeight:"200px",display:"flex",flexDirection:"column",alignItems:"center",justifyContent:"center",gap:"14px"}}>
+                      <Spinner s={44}/>
+                      <div style={{color:C.accent,fontSize:"10px",letterSpacing:"0.15em"}}>SCORING CANDIDATES</div>
+                      <div style={{color:C.muted,fontSize:"9px"}}>
+                        {batchProgress?`${batchProgress.current} of ${batchProgress.total}: ${batchProgress.name}`:"Preparing..."}
+                      </div>
+                    </div>
+                  )}
+
+                  {batchResults.length>0&&(
+                    <div style={{display:"flex",flexDirection:"column",gap:"9px"}}>
+                      <div style={{color:C.muted,fontSize:"9px",letterSpacing:"0.12em",marginBottom:"2px"}}>
+                        {batchResults.length} CANDIDATE{batchResults.length!==1?"S":""} RANKED BY SCORE
+                        {batchLoading&&<span style={{color:C.yellow,marginLeft:"10px"}}>scanning {batchProgress?.current}/{batchProgress?.total}...</span>}
+                      </div>
+
+                      {batchResults.map((r,i)=>{
+                        const isExp=expandedIdx===i;
+                        const isCom=composedIdx===i;
+                        const note=editedNotes[i]||"";
+                        return (
+                          <div key={i} style={{background:C.card,border:`1px solid ${isExp?C.bd2:C.border}`,borderLeft:`3px solid ${scoreColor(r.score)}`,borderRadius:"6px",overflow:"hidden",transition:"border-color 0.15s"}}>
+
+                            {/* Summary row */}
+                            <div style={{padding:"12px 14px",display:"flex",alignItems:"center",gap:"12px",cursor:"pointer"}}
+                              onClick={()=>setExpandedIdx(isExp?null:i)}>
+                              <div style={{textAlign:"center",minWidth:"44px"}}>
+                                <div style={{fontSize:"28px",fontWeight:"bold",color:scoreColor(r.score),lineHeight:1}}>{r.score}</div>
+                                <div style={{fontSize:"8px",color:C.dim}}>/10</div>
+                              </div>
+                              <div style={{flex:1,minWidth:0}}>
+                                <div style={{color:C.text,fontSize:"11px",fontWeight:"bold",marginBottom:"3px",overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>
+                                  {r.candidate_name||r.fileName}
+                                </div>
+                                <div style={{color:C.dim,fontSize:"9px",marginBottom:"5px",overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{r.fileName}</div>
+                                <VTag verdict={r.verdict}/>
+                              </div>
+                              <div style={{color:C.muted,fontSize:"11px",transform:isExp?"rotate(90deg)":"rotate(0deg)",transition:"transform 0.2s",flexShrink:0}}>{">"}</div>
+                            </div>
+
+                            {/* Expanded */}
+                            {isExp&&(
+                              <div style={{borderTop:`1px solid ${C.border}`,padding:"14px",display:"flex",flexDirection:"column",gap:"10px",animation:"up 0.2s ease"}}>
+
+                                <div style={{color:C.muted,fontSize:"9px",lineHeight:"1.6"}}>{r.reasoning}</div>
+
+                                {/* Rubric breakdown */}
+                                {r.rubric_scores&&activeJd?.rubric&&(
+                                  <div style={{padding:"10px 12px",background:"#080b0a",borderRadius:"5px",border:`1px solid ${C.border}`}}>
+                                    <div style={{color:C.accent,fontSize:"8px",letterSpacing:"0.14em",marginBottom:"8px"}}>[*] RUBRIC BREAKDOWN</div>
+                                    {activeJd.rubric.filter(rx=>rx.required).map(rx=>{
+                                      const d=r.rubric_scores[rx.key];
+                                      return <div key={rx.key} style={{marginBottom:"9px"}}>
+                                        <div style={{color:C.text,fontSize:"9px",marginBottom:"3px"}}>{rx.label}</div>
+                                        <RubricBar pts={d?.points} max={rx.max} note={d?.note}/>
+                                      </div>;
+                                    })}
+                                    {activeJd.rubric.filter(rx=>!rx.required).length>0&&<>
+                                      <div style={{borderTop:`1px solid ${C.border}`,margin:"6px 0"}}/>
+                                      <div style={{color:C.muted,fontSize:"8px",letterSpacing:"0.12em",marginBottom:"6px"}}>PREFERRED</div>
+                                      {activeJd.rubric.filter(rx=>!rx.required).map(rx=>{
+                                        const d=r.rubric_scores[rx.key];
+                                        return <div key={rx.key} style={{marginBottom:"9px"}}>
+                                          <div style={{color:C.muted,fontSize:"9px",marginBottom:"3px"}}>{rx.label}</div>
+                                          <RubricBar pts={d?.points} max={rx.max} note={d?.note}/>
+                                        </div>;
+                                      })}
+                                    </>}
+                                  </div>
+                                )}
+
+                                {/* Signals + Gaps */}
+                                <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:"8px"}}>
+                                  <div style={{padding:"9px 11px",background:"#080b0a",borderRadius:"5px",border:`1px solid ${C.border}`}}>
+                                    <div style={{color:C.accent,fontSize:"8px",letterSpacing:"0.12em",marginBottom:"5px"}}>v TOP SIGNALS</div>
+                                    {r.highlights?.map((h,j)=><div key={j} style={{color:C.text,fontSize:"9px",marginBottom:"4px",paddingLeft:"6px",borderLeft:`2px solid ${C.accent}33`,lineHeight:"1.4"}}>{h}</div>)}
+                                  </div>
+                                  <div style={{padding:"9px 11px",background:"#080b0a",borderRadius:"5px",border:`1px solid ${C.border}`}}>
+                                    <div style={{color:C.orange,fontSize:"8px",letterSpacing:"0.12em",marginBottom:"5px"}}>! KEY GAPS</div>
+                                    {r.gaps?.length
+                                      ?r.gaps.map((g,j)=><div key={j} style={{color:C.text,fontSize:"9px",marginBottom:"4px",paddingLeft:"6px",borderLeft:"2px solid #ff8c4233",lineHeight:"1.4"}}>{g}</div>)
+                                      :<div style={{color:C.muted,fontSize:"9px"}}>None identified</div>}
+                                  </div>
+                                </div>
+
+                                {/* Action buttons */}
+                                <div style={{display:"flex",gap:"8px"}}>
+                                  <button onClick={()=>setComposedIdx(isCom?null:i)}
+                                    style={{flex:1,padding:"9px",background:isCom?"#00e87a15":"transparent",
+                                      border:`1px solid ${isCom?C.accent:C.bd2}`,borderRadius:"5px",
+                                      color:isCom?C.accent:C.muted,fontSize:"9px",letterSpacing:"0.12em",
+                                      fontFamily:"monospace",cursor:"pointer",fontWeight:"bold",transition:"all 0.2s"}}>
+                                    {isCom?"HIDE MESSAGE":"COMPOSE MESSAGE"}
+                                  </button>
+                                  <button onClick={()=>addBatchToPipeline(r,note)}
+                                    style={{padding:"9px 16px",background:"transparent",
+                                      border:`1px solid ${C.bd2}`,borderRadius:"5px",color:C.muted,
+                                      fontSize:"9px",letterSpacing:"0.12em",fontFamily:"monospace",cursor:"pointer"}}>
+                                    + PIPELINE
+                                  </button>
+                                </div>
+
+                                {/* Message panel */}
+                                {isCom&&(
+                                  <div style={{padding:"12px",background:"#080b0a",borderRadius:"5px",border:`1px solid ${C.bd2}`,animation:"up 0.2s ease"}}>
+                                    {/* Channel tabs */}
+                                    <div style={{display:"flex",gap:"1px",marginBottom:"12px",background:C.border,borderRadius:"5px",padding:"2px"}}>
+                                      {["linkedin","email"].map(ch=>(
+                                        <button key={ch} onClick={()=>setEditedNotes(p=>({...p,[i+"_ch"]:ch}))}
+                                          style={{flex:1,padding:"5px",background:(editedNotes[i+"_ch"]||"linkedin")===ch?C.card2:"transparent",
+                                            border:"none",borderRadius:"4px",color:(editedNotes[i+"_ch"]||"linkedin")===ch?C.accent:C.muted,
+                                            fontSize:"9px",letterSpacing:"0.12em",fontFamily:"monospace",cursor:"pointer",fontWeight:(editedNotes[i+"_ch"]||"linkedin")===ch?"bold":"normal",
+                                            transition:"all 0.15s",textTransform:"uppercase"}}>
+                                          {ch==="linkedin"?"LinkedIn Note":"Email"}
+                                        </button>
+                                      ))}
+                                    </div>
+
+                                    {/* LinkedIn note */}
+                                    {(editedNotes[i+"_ch"]||"linkedin")==="linkedin"&&(
+                                      <>
+                                        <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:"7px"}}>
+                                          <span style={{color:C.accent,fontSize:"9px",letterSpacing:"0.12em"}}>CONNECTION REQUEST NOTE</span>
+                                          <div style={{display:"flex",gap:"8px",alignItems:"center"}}>
+                                            <CharMeter text={note} max={200}/>
+                                            <CopyBtn text={note}/>
+                                          </div>
+                                        </div>
+                                        <div style={{padding:"5px 9px",background:"#00e87a08",border:"1px solid #00e87a18",borderRadius:"4px",marginBottom:"7px",fontSize:"9px",color:C.muted,lineHeight:"1.5"}}>
+                                          <span style={{color:C.accent}}>Trust signals:</span> exact role title . specific profile detail . job link
+                                        </div>
+                                        {!activeJd?.referral_link&&!activeJd?.url&&<div style={{padding:"5px 9px",background:"#ff44001a",border:"1px solid #ff440030",borderRadius:"4px",color:"#ff7060",fontSize:"9px",marginBottom:"7px"}}>! No link set - add referral or job link above and re-scan.</div>}
+                                        <textarea value={note} onChange={e=>setEditedNotes(p=>({...p,[i]:e.target.value}))}
+                                          style={{width:"100%",background:C.card,border:`1px solid ${C.dim}`,borderRadius:"4px",padding:"9px",
+                                            color:C.text,fontSize:"11px",fontFamily:"monospace",resize:"vertical",lineHeight:"1.6",
+                                            minHeight:"68px",boxSizing:"border-box",transition:"border-color 0.2s"}}/>
+                                        <div style={{color:C.dim,fontSize:"9px",marginTop:"3px"}}>Edit freely before copying.</div>
+                                      </>
+                                    )}
+
+                                    {/* Email */}
+                                    {(editedNotes[i+"_ch"]||"linkedin")==="email"&&(
+                                      <>
+                                        <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:"7px"}}>
+                                          <span style={{color:C.blue,fontSize:"9px",letterSpacing:"0.12em"}}>EMAIL OUTREACH</span>
+                                          <CopyBtn text={`Subject: ${r.email_subject||""}
+
+${editedNotes[i+"_email"]||r.email_body||""}`} label="COPY ALL"/>
+                                        </div>
+                                        <div style={{marginBottom:"8px"}}>
+                                          <div style={{color:C.muted,fontSize:"8px",letterSpacing:"0.1em",marginBottom:"4px"}}>SUBJECT LINE</div>
+                                          <div style={{display:"flex",gap:"7px",alignItems:"center"}}>
+                                            <input value={editedNotes[i+"_subj"]||r.email_subject||""}
+                                              onChange={e=>setEditedNotes(p=>({...p,[i+"_subj"]:e.target.value}))}
+                                              style={{flex:1,background:C.card,border:`1px solid ${C.dim}`,borderRadius:"4px",padding:"6px 9px",
+                                                color:C.text,fontSize:"11px",fontFamily:"monospace",boxSizing:"border-box"}}/>
+                                            <CopyBtn text={editedNotes[i+"_subj"]||r.email_subject||""} small label="COPY"/>
+                                          </div>
+                                        </div>
+                                        <div style={{color:C.muted,fontSize:"8px",letterSpacing:"0.1em",marginBottom:"4px"}}>EMAIL BODY</div>
+                                        <textarea value={editedNotes[i+"_email"]||r.email_body||""}
+                                          onChange={e=>setEditedNotes(p=>({...p,[i+"_email"]:e.target.value}))}
+                                          style={{width:"100%",background:C.card,border:`1px solid ${C.dim}`,borderRadius:"4px",padding:"9px",
+                                            color:C.text,fontSize:"11px",fontFamily:"monospace",resize:"vertical",lineHeight:"1.7",
+                                            minHeight:"180px",boxSizing:"border-box",transition:"border-color 0.2s"}}/>
+                                        <div style={{color:C.dim,fontSize:"9px",marginTop:"3px"}}>Edit before copying. Use Copy All to get subject + body together.</div>
+                                      </>
+                                    )}
+                                  </div>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+        {/* ============== PIPELINE TAB ============== */}
+        {tab==="pipeline"&&(
+          <div>
+            {pipeline.length===0?(
+              <div style={{textAlign:"center",padding:"70px 0",color:C.dim}}>
+                <div style={{fontSize:"36px",opacity:0.12,marginBottom:"12px"}}>[*]</div>
+                <div style={{fontSize:"11px",letterSpacing:"0.1em"}}>PIPELINE IS EMPTY</div>
+                <div style={{fontSize:"9px",color:C.muted,marginTop:"6px"}}>Add strong-fit candidates from the Scan tab</div>
+              </div>
+            ):(
+              <div style={{display:"flex",flexDirection:"column",gap:"10px"}}>
+                <div style={{display:"grid",gridTemplateColumns:"repeat(4,1fr)",gap:"9px",marginBottom:"4px"}}>
+                  {Object.entries(STATUS).map(([s,{color,label}])=>(
+                    <div key={s} style={{padding:"10px",background:C.card,border:`1px solid ${C.border}`,borderRadius:"6px",textAlign:"center"}}>
+                      <div style={{color,fontSize:"20px",fontWeight:"bold",lineHeight:1}}>{pipeline.filter(e=>e.status===s).length}</div>
+                      <div style={{color:C.muted,fontSize:"8px",letterSpacing:"0.08em",marginTop:"3px"}}>{label}</div>
+                    </div>
+                  ))}
+                </div>
+
+                {jds.length>1&&(
+                  <div style={{display:"flex",gap:"6px",flexWrap:"wrap"}}>
+                    <button onClick={()=>setPipeFilter(null)} style={{padding:"3px 10px",background:pipeFilter===null?"#00e87a15":"transparent",border:`1px solid ${pipeFilter===null?C.accent:C.dim}`,borderRadius:"4px",color:pipeFilter===null?C.accent:C.muted,fontSize:"9px",fontFamily:"monospace",cursor:"pointer"}}>ALL ({pipeline.length})</button>
+                    {jds.map(j=>(
+                      <button key={j.id} onClick={()=>setPipeFilter(j.id)} style={{padding:"3px 10px",background:pipeFilter===j.id?"#00e87a15":"transparent",border:`1px solid ${pipeFilter===j.id?C.accent:C.dim}`,borderRadius:"4px",color:pipeFilter===j.id?C.accent:C.muted,fontSize:"9px",fontFamily:"monospace",cursor:"pointer"}}>
+                        {j.title} ({pipeline.filter(p=>p.jdId===j.id).length})
+                      </button>
+                    ))}
+                  </div>
+                )}
+
+                {pipelineView.map(entry=>(
+                  <div key={entry.id} style={{padding:"12px 14px",background:C.card,border:`1px solid ${C.border}`,borderRadius:"6px",display:"grid",gridTemplateColumns:"50px 1fr auto auto",gap:"12px",alignItems:"center",animation:"up 0.2s ease"}}>
+                    <div style={{textAlign:"center"}}>
+                      <div style={{fontSize:"26px",fontWeight:"bold",color:scoreColor(entry.score),lineHeight:1}}>{entry.score}</div>
+                      <div style={{fontSize:"8px",color:C.muted}}>SCORE</div>
+                    </div>
+                    <div>
+                      <div style={{color:C.text,fontSize:"10px",marginBottom:"2px"}}>{entry.snippet}</div>
+                      <div style={{color:C.dim,fontSize:"9px",marginBottom:"4px"}}>{entry.jdTitle} . {entry.ts}</div>
+                      <VTag verdict={entry.verdict}/>
+                    </div>
+                    <CopyBtn text={entry.note} small/>
+                    <select value={entry.status} onChange={e=>setPipeline(p=>p.map(x=>x.id===entry.id?{...x,status:e.target.value}:x))}
+                      style={{background:"#0a0e0c",border:`1px solid ${C.dim}`,color:STATUS[entry.status]?.color||C.muted,padding:"5px 7px",borderRadius:"4px",fontSize:"9px",fontFamily:"monospace",cursor:"pointer",outline:"none"}}>
+                      {Object.entries(STATUS).map(([s,{label}])=><option key={s} value={s}>{label}</option>)}
+                    </select>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+
+      <div style={{borderTop:`1px solid ${C.border}`,padding:"8px 24px",display:"flex",justifyContent:"space-between",color:C.dim,fontSize:"8px",letterSpacing:"0.1em",position:"relative",zIndex:1}}>
+        <span>REFERRAL OUTREACH ENGINE v5.0</span>
+        <span>ANY JOB . ANY PLATFORM . X-RAY -> SCAN -> OUTREACH -> PIPELINE</span>
+      </div>
+    </div>
+  );
+}
